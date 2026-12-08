@@ -5,6 +5,7 @@
 //   1. The "front door": a few scripted questions (name, then which path).
 //      No AI is involved here; it's all in this file.
 //   2. The agent conversation: messages go to /api/chat and the agent replies.
+//      If a human agent takes over, their messages are polled from /api/session/:id/events.
 
 // Display names for the header. (Keep in sync with the names in each agent's prompt.)
 const AGENT_NAMES = {
@@ -36,6 +37,13 @@ const PROFILE_FIELDS = [
 // Categories that count as add-ons when added after a TV is already in the cart.
 const ADDON_CATEGORIES = new Set(["soundbar", "mount", "cable", "streaming"]);
 
+const POLL_MS = 2000; // how often to check for messages from a human agent
+
+// Hidden messages that tell the AI agent what a human agent said and did.
+const agentSaidNote = (e) => `(${e.agent}, a store specialist, said: ${e.text.slice(0, 3800)})`;
+const agentLeftNote = (e) =>
+  e.type === "handed_back" ? `(${e.agent} handed the chat back to you.)` : `(${e.agent} closed the live chat.)`;
+
 // Shortcut: /?agent=product-advisor skips the front door.
 const URL_AGENT = new URLSearchParams(location.search).get("agent");
 
@@ -64,6 +72,11 @@ let history = []; // the agent conversation, sent to the server each time
 let cart = []; // items added, in order: { id, name, price, category, addedAfterTv, role }
 let profile = {}; // shopper-profile fields Nova has saved so far
 let conversationId = 0; // bumps on Start over so late replies from an old chat are ignored
+let sessionId = null; // from the server, only when the agent workspace is on
+let live = false; // true while a human agent has the chat
+let lastEvent = 0; // the last human agent event we've shown
+let sending = false; // a message is on its way to the server
+let pollTimer = null;
 
 // ---------------------------------------------------------------------------
 // Small UI helpers
@@ -239,6 +252,7 @@ function updateCartCount() {
   cartEl.classList.remove("bump");
   void cartEl.offsetWidth; // restart the animation
   cartEl.classList.add("bump");
+  if (live) sendCart();
 }
 
 function addToCart(button, product) {
@@ -290,16 +304,23 @@ function addProductCards(products) {
   scrollToBottom();
 }
 
+// The cart as lists of product ids: everything, and just the add-ons.
+const cartIds = () => ({
+  cart: cart.map((item) => item.id),
+  addons: cart.filter((item) => item.role === "addon").map((item) => item.id),
+});
+
 async function sendToAgent() {
   const myConversation = conversationId;
+  sending = true;
   setInputEnabled(false);
-  const typing = showTyping();
+  const typing = live ? el("div") : showTyping(); // a person doesn't answer instantly
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      // The cart goes along as a list of product ids so the agent knows what's in it.
-      body: JSON.stringify({ agent, visitor, messages: history, cart: cart.map((item) => item.id) }),
+      // The cart goes along so the agent knows what's in it.
+      body: JSON.stringify({ agent, visitor, messages: history, ...cartIds(), ...(sessionId && { sessionId }) }),
     });
     const data = await res.json();
     if (myConversation !== conversationId) return; // visitor clicked Start over meanwhile
@@ -307,19 +328,115 @@ async function sendToAgent() {
 
     if (!res.ok) throw new Error(data.error || "Request failed");
 
+    if (data.relayed) return; // a human has the chat; their reply comes through polling
+    // The AI agent answered, so the human has left. Show what they did before the reply.
+    if (live) await pollEvents(true);
+    if (myConversation !== conversationId) return;
+    if (data.sessionId && data.sessionId !== sessionId) {
+      sessionId = data.sessionId; // first message, or the server restarted
+      lastEvent = 0;
+    }
+
     history.push({ role: "assistant", content: data.reply });
     addBubble(data.reply, "assistant");
     addProductCards(data.products);
     applyProfileUpdates(data.profile_updates);
     applyCartRemovals(data.cart_removals);
+    if (data.escalation === "live") {
+      addBubble("Connecting you to a specialist…", "system");
+      startLive();
+    } else if (data.escalation === "offline") {
+      addBubble("Live chat isn't available right now", "system");
+    }
   } catch (err) {
     if (myConversation !== conversationId) return;
     typing.remove();
     history.pop(); // drop the message that failed so the visitor can resend it
     addBubble(`⚠️ ${err.message}`, "error");
   } finally {
-    if (myConversation === conversationId) setInputEnabled(true);
+    if (myConversation === conversationId) {
+      sending = false;
+      setInputEnabled(true);
+    }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live chat with a human agent. The server relays what we send; their replies
+// are picked up here. Polling only runs while a human has the chat.
+// ---------------------------------------------------------------------------
+
+function startLive() {
+  live = true;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollLoop, POLL_MS);
+}
+
+function stopLive() {
+  live = false;
+  clearTimeout(pollTimer);
+}
+
+async function pollLoop() {
+  const myConversation = conversationId;
+  await pollEvents();
+  if (live && myConversation === conversationId) pollTimer = setTimeout(pollLoop, POLL_MS);
+}
+
+// answered: the AI agent has already replied to the visitor's latest message.
+async function pollEvents(answered = false) {
+  const myConversation = conversationId;
+  let res, data;
+  try {
+    res = await fetch(`/api/session/${sessionId}/events?after=${lastEvent}`);
+    data = await res.json();
+  } catch {
+    return; // connection blip: the next poll tries again
+  }
+  // While a message is on its way, leave this for the next poll so the history stays in order.
+  if (myConversation !== conversationId || !live || (sending && !answered)) return;
+  if (!res.ok) {
+    stopLive();
+    addBubble(answered ? "The live chat has ended" : `⚠️ ${data.error}`, answered ? "system" : "error");
+    return;
+  }
+
+  let handedBack = false;
+  for (const event of data.events) {
+    if (event.seq <= lastEvent) continue;
+    lastEvent = event.seq;
+    if (event.type === "message") {
+      addAgentBubble(event);
+      history.push({ role: "user", content: agentSaidNote(event) });
+      continue;
+    }
+    const text = {
+      resolved: `${event.agent} has closed this chat`,
+      handed_back: `${event.agent} handed you back to ${AGENT_NAMES[agent] || "the assistant"}`,
+      closed: "The live chat has ended",
+    }[event.type];
+    addBubble(text, "system");
+    history.push({ role: "user", content: agentLeftNote(event) });
+    handedBack = event.type === "handed_back";
+  }
+
+  if (data.mode !== "human") stopLive();
+  if (handedBack && !live && !answered) sendToAgent(); // the AI agent picks up where the human left off
+}
+
+function addAgentBubble({ agent: name, text }) {
+  const bubble = addBubble("", "human");
+  bubble.append(el("div", "human-name", name), el("div", null, text));
+  scrollToBottom();
+}
+
+// The cart changed while a human has the chat, so update what they see.
+function sendCart() {
+  fetch(`/api/session/${sessionId}/cart`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(cartIds()),
+  }).catch(() => {}); // the next message sends the cart anyway
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +572,10 @@ form.addEventListener("submit", (event) => {
 // "Start over": clear the chat, name and cart, and go back to the first question.
 document.getElementById("start-over").addEventListener("click", () => {
   conversationId++;
+  stopLive();
+  sessionId = null;
+  lastEvent = 0;
+  sending = false;
   agent = null;
   visitor = { name: null, path: null };
   history = [];

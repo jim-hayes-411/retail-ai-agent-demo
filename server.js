@@ -4,14 +4,18 @@
 //   2. Handles POST /api/chat: runs the conversation with Claude (including any
 //      tool calls) and returns { reply, products, profile_updates, cart_removals }
 //      to the browser
+// With WORKSPACE_URL set, either agent can send the chat to a human in the Agent Workspace.
+// This server then relays messages both ways instead of calling Claude.
 
 import "dotenv/config"; // loads variables from .env into process.env
 import express from "express";
 import Anthropic from "@anthropic-ai/sdk";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CATEGORIES, searchProducts, getProductsByIds } from "./catalog.js";
+import * as workspace from "./workspace-connector.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const AGENTS_DIR = path.join(here, "agents");
@@ -20,6 +24,11 @@ const MODEL = "claude-sonnet-5-5";
 const DEFAULT_AGENT = "sales-leadgen";
 const MAX_TOOL_ROUNDS = 6; // safety limit on back-and-forth tool calls per message
 const MAX_CARDS = 6; // most product cards shown under one reply
+const SESSION_IDLE_MS = 2 * 60 * 60 * 1000; // forget sessions idle for 2 hours
+// Chats with a human agent run longer, so allow more history when the workspace is on.
+const MAX_HISTORY = workspace.enabled ? 400 : 100;
+const BODY_LIMIT = workspace.enabled ? "1mb" : "100kb";
+const OPENER = "Hi!"; // the hidden first message the chat page sends to get a greeting
 
 if (!process.env.ANTHROPIC_API_KEY) {
   console.error("Missing ANTHROPIC_API_KEY. Copy .env.example to .env and add your key.");
@@ -28,6 +37,43 @@ if (!process.env.ANTHROPIC_API_KEY) {
 
 // The SDK reads ANTHROPIC_API_KEY from the environment automatically.
 const client = new Anthropic();
+
+// ---------------------------------------------------------------------------
+// Sessions: in memory, only used when the agent workspace is on. The id is the
+// conversation id the workspace knows the chat by.
+// ---------------------------------------------------------------------------
+const sessions = new Map();
+
+function newSession() {
+  const session = {
+    id: crypto.randomUUID(),
+    counted: false, // reported to the workspace as a bot conversation
+    visitor: {}, // { name, path }
+    profile: {}, // shopper-profile fields Nova has saved
+    cart: {}, // { id: count }
+    addons: {}, // { id: count } of the cart items that count as add-ons
+    recommended: new Set(), // ids of every product shown as a card
+    mode: "bot", // "human" while a person in the agent workspace has the chat
+    human: null, // { id: workspace escalation id, agent: name or null while waiting }
+    lastHuman: null, // the last finished human chat: { id, agent, outcome, note }
+    missedHuman: false, // asked for a person while the workspace was down
+    events: [], // what the human agent did, for the chat page to pick up
+    lastSeen: Date.now(),
+  };
+  sessions.set(session.id, session);
+  return session;
+}
+
+function getSession(id) {
+  const session = typeof id === "string" ? sessions.get(id) : null;
+  if (session) session.lastSeen = Date.now();
+  return session || null;
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - SESSION_IDLE_MS;
+  for (const [id, s] of sessions) if (s.lastSeen < cutoff) sessions.delete(id);
+}, 10 * 60 * 1000).unref();
 
 // ---------------------------------------------------------------------------
 // Tools: descriptions Claude reads to decide when and how to call each tool.
@@ -113,6 +159,27 @@ const PRODUCT_TOOLS = [
   },
 ];
 
+// Added to both agents when the agent workspace is on.
+const ESCALATE_TOOL = {
+  name: "escalate_to_human",
+  description:
+    "Hand the conversation to a human store specialist, who joins this same chat with a summary and the transcript. " +
+    "Call it right away when the customer asks for a person or an agent.",
+  input_schema: {
+    type: "object",
+    properties: {
+      reason: {
+        type: "string",
+        description:
+          "What they need help with, in a few words. Use one of these if it fits: 'Bulk order quote', 'Question about " +
+          "delivery or returns', 'Help choosing a product'. Use 'Customer asked for a person' only if you don't know the topic.",
+      },
+    },
+    required: ["reason"],
+    additionalProperties: false,
+  },
+};
+
 // The shopper-profile fields, and the allowed values for the ones with a fixed list.
 const PROFILE_FIELDS = ["room", "lighting", "main_use", "budget", "setup", "current_sound", "viewing_distance", "notes"];
 const PROFILE_CHOICES = { lighting: ["bright", "dim", "mixed"], setup: ["wall-mount", "stand"] };
@@ -161,6 +228,13 @@ const AGENT_SETTINGS = {
 };
 const DEFAULT_SETTINGS = { tools: null, effort: "low" }; // quick, chatty replies
 
+// Which workspace queue each agent's escalations go to. Agents not listed can't escalate.
+const HANDOFF_SKILLS = {
+  "sales-leadgen": "retail.sales",
+  "product-advisor": "retail.support",
+};
+const canEscalate = (agent) => workspace.enabled && Object.hasOwn(HANDOFF_SKILLS, agent);
+
 // Run one tool call. Returns the text to send back to Claude. Products to show
 // are added to `out.cards` (card data always comes from the catalog itself),
 // shopper-profile changes are merged into `out.profile` (latest value wins), and
@@ -198,6 +272,213 @@ function runTool(name, input, out) {
     return { content: JSON.stringify({ shown: found.map((p) => p.id), not_found: notFound }) };
   }
   return { content: `Unknown tool: ${name}`, is_error: true };
+}
+
+// ---------------------------------------------------------------------------
+// Human agent (only when the agent workspace is configured)
+// ---------------------------------------------------------------------------
+
+const PROFILE_LABELS = {
+  room: "Room",
+  lighting: "Lighting",
+  main_use: "Main use",
+  budget: "Budget",
+  setup: "Setup",
+  current_sound: "Current sound",
+  viewing_distance: "Viewing distance",
+  notes: "Notes",
+};
+const ADDON_CATEGORIES = new Set(["soundbar", "mount", "cable", "streaming"]); // same list as public/app.js
+const dollars = (n) => "$" + n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+
+// What the human agent sees next to the chat, as the generic sections the workspace draws.
+function contextSections({ visitor, profile, cart, addons, recommended }) {
+  const fields = { Name: visitor.name || "Not given" };
+  if (visitor.path) fields["Buying for"] = visitor.path === "commercial" ? "A business" : "Themselves";
+  for (const [key, label] of Object.entries(PROFILE_LABELS)) if (profile[key]) fields[label] = profile[key];
+  return [
+    { title: "Shopper profile", type: "fields", data: fields },
+    { title: "Cart", type: "list", data: cartLines(cart, addons) },
+    {
+      title: "Recommended products",
+      type: "list",
+      data: recommended.size
+        ? getProductsByIds([...recommended]).found.map((p) => `${p.name}, ${dollars(p.price)}${p.in_stock ? "" : " (out of stock)"}`)
+        : ["None shown yet"],
+    },
+  ];
+}
+
+// One line per product, then the total and how much of it is add-ons.
+// The chat page knows which items were added after a TV; names and prices come from the catalog.
+function cartLines(cart, addons) {
+  const { found } = getProductsByIds(Object.keys(cart));
+  if (!found.length) return ["Cart is empty"];
+  const hasTv = found.some((p) => p.category === "tv");
+  let total = 0;
+  let addonTotal = 0;
+  const lines = found.map((p) => {
+    const count = cart[p.id];
+    const addonCount = hasTv && ADDON_CATEGORIES.has(p.category) ? Math.min(addons[p.id] || 0, count) : 0;
+    total += p.price * count;
+    addonTotal += p.price * addonCount;
+    return `${p.name}${count > 1 ? ` × ${count}` : ""}, ${dollars(p.price * count)}${addonCount ? " (add-on)" : ""}`;
+  });
+  const share = total ? Math.round((addonTotal / total) * 100) : 0;
+  return [...lines, `Total: ${dollars(total)}`, `Add-on revenue: ${dollars(addonTotal)} (${share}% of order)`];
+}
+
+// The chat so far. Hidden notes from the chat page, in (brackets), are shown as events.
+function transcriptMessages(history) {
+  return history.slice(history[0].content === OPENER ? 1 : 0).map((m) => {
+    if (m.role === "user" && /^\(.*\)$/s.test(m.content)) return { role: "bot", text: `[Event] ${m.content.slice(1, -1)}` };
+    return { role: m.role === "user" ? "customer" : "bot", text: m.content };
+  });
+}
+
+// A short summary for the human taking over, or null if Claude can't be reached.
+async function summarize(reason, transcript) {
+  try {
+    const response = await client.beta.messages.create({
+      model: MODEL,
+      max_tokens: 400,
+      system:
+        "You write short internal notes for an electronics store's specialists. Plain text, 2–3 sentences, no greeting, " +
+        "no markdown. State only facts from the material given. Call the customer by name or \"they\", never \"he\" or \"she\".",
+      messages: [
+        {
+          role: "user",
+          content:
+            "Summarize this chat for the human specialist taking over. Say what the customer needs, what has been done so " +
+            "far and anything still open. For a business buyer, include their company, role, need and timeline if known.\n\n" +
+            `Reason for escalation: ${reason}\n\nTranscript:\n` +
+            transcript.map((m) => `${m.role === "customer" ? "Customer" : "Assistant"}: ${m.text}`).join("\n"),
+        },
+      ],
+      output_config: { effort: "low" },
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+    });
+    return response.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim() || null;
+  } catch (err) {
+    console.error("Summary failed:", err.message);
+    return null;
+  }
+}
+
+const workspaceCustomer = (session) => ({ name: session.visitor.name || null, email: null, verified: false });
+
+// Send the chat to the workspace. If that works, the chat is in human mode.
+async function escalate(session, agent, reason, history) {
+  if (session.mode === "human") return { status: "already_escalated" };
+  const transcript = transcriptMessages(history);
+  const summary = (await summarize(reason, transcript)) || `Customer asked for a person. Reason: ${reason}.`;
+  try {
+    const result = await workspace.escalate({
+      conversationId: session.id,
+      skill: HANDOFF_SKILLS[agent],
+      priority: "normal",
+      reason,
+      customer: workspaceCustomer(session),
+      summary,
+      transcript,
+      context: { sections: contextSections(session) },
+    });
+    session.mode = "human";
+    session.human = { id: result.id, agent: result.agent || null };
+    session.missedHuman = false;
+    return {
+      status: "escalated",
+      live: true,
+      message: "A specialist will join this chat. The customer stays in this window and can keep typing.",
+    };
+  } catch (err) {
+    console.error("Agent workspace escalation failed:", err.message);
+    session.missedHuman = true;
+    return {
+      status: "unavailable",
+      live: false,
+      message:
+        "Live chat with a specialist isn't available right now. Say so, don't say you're connecting them, and offer to " +
+        "keep helping or to try again in a few minutes.",
+    };
+  }
+}
+
+// Queue something for the chat page, which polls GET /api/session/:id/events.
+function addEvent(session, type, agent, text) {
+  session.events.push({ seq: session.events.length + 1, type, agent, text });
+}
+
+// The human is done: back to Claude. outcome: resolved | handed_back | closed (we
+// only found out when the workspace refused a message).
+function endHuman(session, outcome, agent, note = "") {
+  const name = agent || session.human.agent || "The specialist";
+  session.lastHuman = { id: session.human.id, agent: name, outcome, note };
+  session.mode = "bot";
+  session.human = null;
+  addEvent(session, outcome, name);
+}
+
+// Pass the customer's message to the human. Returns sent | closed | failed.
+async function relayToHuman(session, text) {
+  const { id } = session.human;
+  try {
+    const result = await workspace.sendCustomerMessage(id, text);
+    if (session.human?.id === id && result.agent) session.human.agent = result.agent;
+    return "sent";
+  } catch (err) {
+    if (workspace.isClosedError(err)) {
+      if (session.human?.id === id) endHuman(session, "closed");
+      return "closed";
+    }
+    console.error("Agent workspace message failed:", err.message);
+    return "failed";
+  }
+}
+
+// What the workspace calls back with. Returning false answers 404.
+const handoffHandlers = {
+  onMessage({ conversationId, escalationId, agent, text }) {
+    const session = getSession(conversationId);
+    if (!session || !text || !session.human || session.human.id !== escalationId) return false;
+    if (agent?.name) session.human.agent = agent.name;
+    addEvent(session, "message", agent?.name || "Store specialist", String(text));
+  },
+  onResolve: (body) => finishHuman(body, "resolved"),
+  onHandback: (body) => finishHuman(body, "handed_back"),
+};
+
+function finishHuman({ conversationId, escalationId, agent, note }, outcome) {
+  const session = getSession(conversationId);
+  if (!session || !escalationId) return false;
+  if (session.human?.id !== escalationId) return session.lastHuman?.id === escalationId; // a repeat is fine
+  endHuman(session, outcome, agent?.name, String(note ?? ""));
+  return true;
+}
+
+// Extra instructions for an agent that can escalate. They're here and not in agents/*.md
+// so the prompts don't mention a live handoff when the workspace is off.
+function withHandoffNote(systemPrompt, session) {
+  const parts = [
+    "Human handoff: when the customer asks for a person, an agent or a human, call escalate_to_human right away, then say " +
+      "you're connecting them with a specialist who will have the conversation so far. If you're stuck, they seem " +
+      "frustrated, or they need something another team handles, offer a person first and escalate if they say yes. " +
+      "Don't say you're connecting them to anyone without calling the tool.",
+  ];
+  if (session.lastHuman) {
+    const { agent, outcome, note } = session.lastHuman;
+    parts.push(
+      outcome === "handed_back"
+        ? `${agent} (a human specialist) was in this chat and handed it back to you with this note: "${note}"\n` +
+            "Pick up where they left off without making the customer repeat anything. Your boundaries still apply."
+        : `${agent} (a human specialist) was in this chat and has closed it. You're helping the customer again.`
+    );
+  }
+  if (session.missedHuman) {
+    parts.push("The customer asked for a person earlier, but live chat wasn't available. If they ask again, call escalate_to_human to retry.");
+  }
+  return `${systemPrompt.trimEnd()}\n\n${parts.join("\n\n")}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +536,7 @@ function isValidHistory(messages) {
   return (
     Array.isArray(messages) &&
     messages.length > 0 &&
-    messages.length <= 100 &&
+    messages.length <= MAX_HISTORY &&
     messages.every(
       (m) =>
         (m.role === "user" || m.role === "assistant") &&
@@ -268,7 +549,7 @@ function isValidHistory(messages) {
 }
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: BODY_LIMIT }));
 app.use(express.static(path.join(here, "public")));
 
 // List the available agents (one per file in /agents).
@@ -280,24 +561,87 @@ app.get("/api/agents", (req, res) => {
   res.json({ agents, default: DEFAULT_AGENT });
 });
 
+if (workspace.enabled) {
+  // The workspace calls these when the human agent replies, resolves or hands back.
+  app.use("/api/handoff", workspace.handoffRoutes(handoffHandlers));
+
+  // The chat page polls this while a human has the chat. ?after= is the last event it has.
+  app.get("/api/session/:id/events", (req, res) => {
+    const session = getSession(req.params.id);
+    if (!session) return res.status(404).json({ error: "The live chat was disconnected. Send a message to carry on." });
+    const after = Number(req.query.after) || 0;
+    res.json({ mode: session.mode, events: session.events.filter((e) => e.seq > after) });
+  });
+
+  // The cart changed while a human has the chat: refresh what they see.
+  app.post("/api/session/:id/cart", (req, res) => {
+    const session = getSession(req.params.id);
+    if (!session) return res.status(404).json({ error: "No such session" });
+    session.cart = cartCounts(req.body?.cart);
+    session.addons = cartCounts(req.body?.addons);
+    if (session.mode === "human") {
+      workspace
+        .updateContext(session.human.id, { context: { sections: contextSections(session) } })
+        .catch((err) => console.error("Agent workspace context update failed:", err.message));
+    }
+    res.json({ status: "ok" });
+  });
+}
+
 app.post("/api/chat", async (req, res) => {
-  const { messages: history, agent = DEFAULT_AGENT, visitor, cart: cartIds } = req.body || {};
+  const { messages: history, agent = DEFAULT_AGENT, visitor, cart: cartIds, addons, sessionId } = req.body || {};
 
   const agentPrompt = loadAgentPrompt(agent);
   if (!agentPrompt) return res.status(400).json({ error: `Unknown agent: ${agent}` });
   if (!isValidHistory(history)) return res.status(400).json({ error: "Invalid message history." });
 
+  // A missing or forgotten session (first message, server restart) gets a new one.
+  let session = null;
+  if (workspace.enabled) {
+    session = getSession(sessionId) || newSession();
+    session.visitor = { name: validName(visitor?.name), path: Object.hasOwn(VISITOR_PATHS, visitor?.path) ? visitor.path : null };
+    session.cart = cartCounts(cartIds);
+    session.addons = cartCounts(addons);
+    // Count the conversation once the customer says something, not when the page opens.
+    if (!session.counted && (history.length > 1 || history[0].content !== OPENER)) {
+      session.counted = true;
+      workspace.reportConversation(session.id);
+    }
+    // A human has this chat: pass the message on instead of calling Claude.
+    if (session.mode === "human") {
+      const relay = await relayToHuman(session, history.at(-1).content);
+      if (relay === "failed") return res.status(502).json({ error: "Your message didn't reach the specialist. Please try again." });
+      if (relay === "sent") return res.json({ relayed: true, sessionId: session.id });
+      // "closed": the human chat is over, so the agent answers below
+    }
+  }
+
   const settings = AGENT_SETTINGS[agent] || DEFAULT_SETTINGS;
+  const tools = canEscalate(agent) ? [...(settings.tools || []), ESCALATE_TOOL] : settings.tools;
   const cart = cartCounts(cartIds); // { id: count }; remove_from_cart updates it as it goes
   let systemPrompt = withVisitorNote(agentPrompt, visitor);
   if (settings.cart) systemPrompt += `\n\n${cartNote(cart)}`;
+  if (canEscalate(agent)) systemPrompt = withHandoffNote(systemPrompt, session);
   // Copy the browser's history; tool calls and results get appended to this copy.
   const messages = history.map((m) => ({ role: m.role, content: m.content }));
   const cards = [];
   const profile = {}; // shopper-profile fields Claude saved during this message
   const removals = {}; // { id: quantity } Claude removed from the cart during this message
   // Everything the browser gets back, apart from the reply text.
-  const extras = () => ({ products: cards, profile_updates: profile, cart_removals: removals });
+  let escalation = null; // "live" = a human is joining, "offline" = the workspace is down
+  const extras = () => ({
+    products: cards,
+    profile_updates: profile,
+    cart_removals: removals,
+    ...(session && { sessionId: session.id, escalation }),
+  });
+  // Keep the session in step with what the tools just did, so a human sees the latest.
+  const updateSession = () => {
+    Object.assign(session.profile, profile);
+    if (profile.name) session.visitor.name = profile.name;
+    session.cart = { ...cart };
+    for (const card of cards) session.recommended.add(card.id);
+  };
 
   try {
     // The tool-use loop: ask Claude; if it wants tools, run them, send the
@@ -308,7 +652,7 @@ app.post("/api/chat", async (req, res) => {
         max_tokens: 4000,
         system: systemPrompt,
         messages,
-        ...(settings.tools && { tools: settings.tools }),
+        ...(tools && { tools }),
         output_config: { effort: settings.effort },
         // If Claude declines a message for safety reasons, let the API retry it
         // on a suitable fallback model automatically.
@@ -337,19 +681,32 @@ app.post("/api/chat", async (req, res) => {
       // Claude asked for tools. Add its turn to the conversation unchanged,
       // run every tool it asked for, and send all results back in one message.
       messages.push({ role: "assistant", content: response.content });
-      const toolResults = response.content
-        .filter((block) => block.type === "tool_use")
-        .map((block) => {
-          const result = runTool(block.name, block.input, { cards, profile, cart, removals });
-          console.log(`[${agent}] tool ${block.name}`, JSON.stringify(block.input));
-          return { type: "tool_result", tool_use_id: block.id, ...result };
-        });
+      const toolResults = [];
+      for (const block of response.content.filter((b) => b.type === "tool_use")) {
+        let result;
+        if (block.name === ESCALATE_TOOL.name && canEscalate(agent)) {
+          const reason = String(block.input?.reason || "Customer asked for a person").slice(0, 200);
+          const outcome = await escalate(session, agent, reason, history);
+          if (outcome.live !== undefined) escalation = outcome.live ? "live" : "offline";
+          result = { content: JSON.stringify(outcome) };
+        } else {
+          result = runTool(block.name, block.input, { cards, profile, cart, removals });
+          if (session) updateSession();
+        }
+        console.log(`[${agent}] tool ${block.name}`, JSON.stringify(block.input));
+        toolResults.push({ type: "tool_result", tool_use_id: block.id, ...result });
+      }
       messages.push({ role: "user", content: toolResults });
     }
 
     console.error(`[${agent}] stopped after ${MAX_TOOL_ROUNDS} tool rounds`);
     res.json({ reply: "Sorry, I got a bit tangled up there. Could you rephrase that?", ...extras() });
   } catch (err) {
+    // The chat already went to a human, so the page has to know even if Claude failed after that.
+    if (escalation === "live") {
+      console.error("Claude failed after escalating:", err.message);
+      return res.json({ reply: "I'm connecting you with a specialist now.", ...extras() });
+    }
     // Log details on the server only; don't leak internals to the browser.
     if (err instanceof Anthropic.AuthenticationError) {
       console.error("Authentication failed: check ANTHROPIC_API_KEY in .env");
@@ -368,6 +725,16 @@ app.post("/api/chat", async (req, res) => {
 const server = app.listen(PORT);
 server.on("listening", () => {
   console.log(`Chat demo running at http://localhost:${PORT}`);
+  if (workspace.enabled) {
+    workspace.register({
+      botId: "retail",
+      name: "Retail bot",
+      brand: "Z.Electronics",
+      color: "#2563eb",
+      callbackUrl: `http://localhost:${PORT}/api/handoff`,
+      skills: Object.values(HANDOFF_SKILLS),
+    });
+  }
 });
 server.on("error", (err) => {
   if (err.code === "EADDRINUSE") {

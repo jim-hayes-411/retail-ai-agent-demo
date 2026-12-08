@@ -1,5 +1,5 @@
 {
-  "name": "chat-agent",
+  "name": "retail-agent",
   "version": "1.0.0",
   "description": "Local demo: a web chat window that talks to an AI agent via the Anthropic API",
   "type": "module",

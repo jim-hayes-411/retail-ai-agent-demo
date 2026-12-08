@@ -1,4 +1,4 @@
-# chat-agent
+# retail-agent
 # AI Web Messaging Agents — Lead Gen & Guided Selling Demo
 
 A working prototype of AI agents in a web messaging window, built to show how
@@ -39,6 +39,26 @@ The server handles the API calls and tools. That separation means:
 - Swapping the catalog and prompt re-targets the demo to a new brand or vertical.
 - The API key stays on the server and out of source control.
 
+## Human agent handoff
+
+Optional. When a visitor asks for a person, Zoltan or Nova can send the chat to a separate Agent
+Workspace app, where a human agent picks it up with a summary and the transcript already on screen.
+
+- **Routing:** Zoltan's chats go to the `retail.sales` queue and Nova's to `retail.support`.
+- **Context:** the human sees the shopper profile, the cart with add-on revenue, and the products
+  recommended so far. The cart stays up to date while they chat.
+- **Live chat:** the visitor stays in the same window. The server relays messages instead of calling
+  Claude, and the page polls for replies every 2 seconds (production would use websockets).
+- **Hand back or resolve:** the human hands the chat back with a note and the AI agent carries on
+  from there, or closes it.
+- **Containment:** each conversation is reported to the workspace once the visitor sends a message,
+  so its Reports page can show how many never needed a person. Only a random id and the start time are sent.
+- **Workspace down:** the agent says live chat isn't available and tries again the next time the visitor asks.
+
+To switch it on, set `WORKSPACE_URL` (e.g. `http://localhost:3100`) and `WORKSPACE_BOT_KEY` (retail's
+key from the workspace's `BOT_KEYS`) in `.env`, then restart. If either is blank, it's off and the
+demo works as it does without a workspace. Sessions are kept in memory, so a restart ends any live chat.
+
 ## Project structure
 
 ```
@@ -46,6 +66,7 @@ agents/          Agent prompts (one file per agent)
 data/            Sample product catalog (fictional brands)
 public/          Chat window UI
 server.js        Server, Claude API calls, tool handling
+workspace-connector.js  Agent Workspace client and /api/handoff routes (no retail code)
 ```
 
 ## How I built it

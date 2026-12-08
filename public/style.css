@@ -86,6 +86,26 @@ body {
   border-bottom-left-radius: 4px;
 }
 
+/* A human agent from the agent workspace */
+.bubble.human {
+  align-self: flex-start;
+  background: #e0f2f1;
+  border-bottom-left-radius: 4px;
+}
+.human-name { font-size: 0.75rem; font-weight: 600; color: #0b6e70; }
+
+/* "Connecting you to a specialist…" and similar */
+.bubble.system {
+  align-self: center;
+  max-width: 92%;
+  background: #fff4dc;
+  color: #9a6400;
+  font-size: 0.85rem;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 6px 14px;
+}
+
 .bubble.error {
   align-self: center;
   background: #fdecec;
