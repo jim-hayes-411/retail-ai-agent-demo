@@ -140,7 +140,8 @@ const NOT_NAME_WORDS = new Set([
 function cleanName(raw) {
   let s = raw
     .trim()
-    .replace(/[’‘]/g, "'") // curly apostrophes → plain (O’Brien → O'Brien)
+    .replace(/[’‘"]/g, "'") // curly apostrophes and " typos → plain (O’Brien → O'Brien, i"m → i'm)
+    .replace(/^'+|'+$/g, "") // quotes around the whole answer ("Jim" → Jim)
     .replace(/\s+/g, " "); // collapse repeated spaces
 
   // Accept friendly answers like "Hi, I'm Sam", "my name is Sam" or "Sam here, thanks!".
@@ -160,6 +161,9 @@ function cleanName(raw) {
   return s[0].toUpperCase() + s.slice(1);
 }
 
+// "No thanks", "I'd rather not say": they chose not to give a name, so the agent won't ask again.
+const DECLINED_NAME = /\b(no|nope|nah|none|skip|pass|anonymous|rather not|prefer not|not telling)\b/i;
+
 function startFrontDoor() {
   stage = "name";
   setHeader("Welcome", "We usually reply instantly");
@@ -169,6 +173,7 @@ function startFrontDoor() {
 
 function handleNameAnswer(text) {
   visitor.name = cleanName(text);
+  visitor.declinedName = !visitor.name && DECLINED_NAME.test(text);
   const greeting = visitor.name ? `Nice to meet you, ${visitor.name}!` : "Thanks!";
   addBubble(`${greeting} Are you a commercial buyer, or shopping for yourself?`, "assistant");
   showPathButtons();

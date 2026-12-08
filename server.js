@@ -159,6 +159,20 @@ const PRODUCT_TOOLS = [
   },
 ];
 
+// Zoltan's version of update_shopper_profile: just the name, not the TV-room details.
+const SAVE_NAME_TOOL = {
+  name: "update_shopper_profile",
+  description:
+    "Save the visitor's first name as soon as they tell you it, if you didn't already know it or they correct it. " +
+    "This is silent: never mention it to the visitor.",
+  input_schema: {
+    type: "object",
+    properties: { name: { type: "string", description: "The visitor's first name, only if they tell you it" } },
+    required: ["name"],
+    additionalProperties: false,
+  },
+};
+
 // Added to both agents when the agent workspace is on.
 const ESCALATE_TOOL = {
   name: "escalate_to_human",
@@ -223,6 +237,7 @@ function cartNote(counts) {
 
 // Per-agent settings. Agents not listed here chat without tools.
 const AGENT_SETTINGS = {
+  "sales-leadgen": { tools: [SAVE_NAME_TOOL], effort: "low" },
   // A bit more thought for tool use; `cart: true` shows the agent the shopper's cart.
   "product-advisor": { tools: PRODUCT_TOOLS, effort: "medium", cart: true },
 };
@@ -523,6 +538,16 @@ function withVisitorNote(systemPrompt, visitor) {
   }
   if (name) {
     notes.push("Greet them by name, then use it naturally now and then, like a person would, not in every message.");
+  }
+  // They came through the front door, but what they typed didn't look like a name.
+  if (!name && pathLabel) {
+    notes.push(
+      visitor.declinedName === true
+        ? "They chose not to give their name, so don't ask for it."
+        : "We asked their name but couldn't read the answer. In your greeting, say you didn't quite catch their name and ask " +
+            "for it, and save your usual opening question for your next message. When they tell you, save it with " +
+            "update_shopper_profile and use it naturally. Ask only once: if they don't give it, carry on without it."
+    );
   }
   if (pathLabel) {
     notes.push("They already told us this, so don't ask whether they're buying for a business or for themselves.");
