@@ -44,6 +44,8 @@ The server handles the API calls and tools. That separation means:
 Optional. When a visitor asks for a person, Zoltan or Nova can send the chat to a separate Agent
 Workspace app, where a human agent picks it up with a summary and the transcript already on screen.
 
+The workspace has its own repo: [agent-workspace](https://github.com/jim-hayes-411/agent-workspace).
+
 - **Routing:** Zoltan's chats go to the `retail.sales` queue and Nova's to `retail.support`.
 - **Context:** the human sees the shopper profile, the cart with add-on revenue, and the products
   recommended so far. The cart stays up to date while they chat.
